@@ -1,0 +1,6 @@
+{
+  "name": "Web Matrix",
+  "description": "Terminal-inspired multi-pane WebView dashboard for responsive web preview and live monitoring.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
