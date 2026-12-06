@@ -9,21 +9,31 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.webkit.*
+import java.util.Random
 
 object SmartWebViewConfigurator {
 
     enum class ViewportMode(val label: String) {
         RESPONSIVE("Responsive"),
-        IPHONE("iPhone (393x852)"),
-        MOBILE("Mobile (360x800)"),
+        IPHONE("i-Phone"),
+        MOBILE("Mobile (Android)"),
         COMPACT("Compact View"),
         DESKTOP("Desktop (1280x800)")
     }
 
-    private val DESKTOP_UAS = listOf(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
+    private val rng = Random()
+
+    fun resolveEffectiveCategory(selectedMode: ViewportMode): DeviceCategory {
+        return when (selectedMode) {
+            ViewportMode.IPHONE -> DeviceCategory.IPHONE
+            ViewportMode.MOBILE, ViewportMode.COMPACT -> DeviceCategory.ANDROID
+            ViewportMode.DESKTOP -> DeviceCategory.DESKTOP
+            ViewportMode.RESPONSIVE -> {
+                val choices = arrayOf(DeviceCategory.ANDROID, DeviceCategory.IPHONE, DeviceCategory.DESKTOP)
+                choices[rng.nextInt(choices.size)]
+            }
+        }
+    }
 
     fun normalizeSmartLink(rawUrl: String): String {
         var url = rawUrl.trim()
@@ -38,7 +48,7 @@ object SmartWebViewConfigurator {
     fun configure(
         webView: WebView,
         slotNumber: Int,
-        mode: ViewportMode,
+        getMode: () -> ViewportMode,
         getProfile: () -> DeviceFingerprintProfile,
         onLog: (String) -> Unit,
         onPageLoaded: (String) -> Unit
@@ -62,7 +72,7 @@ object SmartWebViewConfigurator {
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
 
-        applyViewportAndProfile(webView, slotNumber, mode, getProfile())
+        applyViewportAndProfile(webView, getMode(), getProfile())
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -96,9 +106,10 @@ object SmartWebViewConfigurator {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 val currentProfile = getProfile()
-                applyViewportAndProfile(view, slotNumber, mode, currentProfile)
+                val currentMode = getMode()
+                applyViewportAndProfile(view, currentMode, currentProfile)
                 if (currentProfile.isRealFingerprintEnabled) {
-                    view.evaluateJavascript(buildFingerprintJs(mode, currentProfile), null)
+                    view.evaluateJavascript(buildFingerprintJs(currentMode, currentProfile), null)
                 }
             }
 
@@ -106,9 +117,10 @@ object SmartWebViewConfigurator {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
                 val currentProfile = getProfile()
-                applyViewportScaleOnly(view, mode)
+                val currentMode = getMode()
+                applyViewportScaleOnly(view, currentMode, currentProfile)
                 if (currentProfile.isRealFingerprintEnabled) {
-                    view.evaluateJavascript(buildFingerprintJs(mode, currentProfile), null)
+                    view.evaluateJavascript(buildFingerprintJs(currentMode, currentProfile), null)
                 }
                 val current = url ?: ""
                 if (current.isNotEmpty() && current != "about:blank") {
@@ -182,66 +194,52 @@ object SmartWebViewConfigurator {
 
     fun applyViewportAndProfile(
         webView: WebView,
-        slotNumber: Int,
         mode: ViewportMode,
         profile: DeviceFingerprintProfile
     ) {
         val settings = webView.settings
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
+        settings.userAgentString = profile.userAgent
 
-        when (mode) {
-            ViewportMode.DESKTOP -> {
-                settings.userAgentString = DESKTOP_UAS[(slotNumber - 1).coerceAtLeast(0) % DESKTOP_UAS.size]
-                settings.setSupportZoom(true)
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-            }
-            ViewportMode.IPHONE -> {
-                settings.userAgentString = if (profile.platform == "iPhone") {
-                    profile.userAgent
-                } else {
-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
-                }
-            }
-            ViewportMode.COMPACT,
-            ViewportMode.MOBILE,
-            ViewportMode.RESPONSIVE -> {
-                settings.userAgentString = profile.userAgent
-            }
+        if (profile.category == DeviceCategory.DESKTOP || mode == ViewportMode.DESKTOP) {
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
         }
-        applyViewportScaleOnly(webView, mode)
+        applyViewportScaleOnly(webView, mode, profile)
     }
 
-    private fun applyViewportScaleOnly(webView: WebView, mode: ViewportMode) {
+    private fun applyViewportScaleOnly(
+        webView: WebView,
+        mode: ViewportMode,
+        profile: DeviceFingerprintProfile
+    ) {
         val settings = webView.settings
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
-        when (mode) {
-            ViewportMode.DESKTOP -> webView.setInitialScale(55)
-            ViewportMode.COMPACT -> webView.setInitialScale(85)
-            ViewportMode.IPHONE -> webView.setInitialScale(95)
-            ViewportMode.MOBILE -> webView.setInitialScale(100)
-            ViewportMode.RESPONSIVE -> webView.setInitialScale(0)
+        when {
+            profile.category == DeviceCategory.DESKTOP || mode == ViewportMode.DESKTOP -> {
+                webView.setInitialScale(55)
+            }
+            mode == ViewportMode.COMPACT -> {
+                webView.setInitialScale(85)
+            }
+            profile.category == DeviceCategory.IPHONE || mode == ViewportMode.IPHONE -> {
+                webView.setInitialScale(95)
+            }
+            else -> {
+                webView.setInitialScale(100)
+            }
         }
     }
 
     private fun buildFingerprintJs(mode: ViewportMode, profile: DeviceFingerprintProfile): String {
-        val targetW = when (mode) {
-            ViewportMode.DESKTOP -> 1280
-            ViewportMode.IPHONE -> 393
-            ViewportMode.MOBILE -> 360
-            else -> profile.screenWidth
-        }
-        val targetH = when (mode) {
-            ViewportMode.DESKTOP -> 800
-            ViewportMode.IPHONE -> 852
-            ViewportMode.MOBILE -> 800
-            else -> profile.screenHeight
-        }
-        val platform = if (mode == ViewportMode.DESKTOP) "Win32" else if (mode == ViewportMode.IPHONE) "iPhone" else profile.platform
-        val vendor = if (mode == ViewportMode.IPHONE) "Apple Computer, Inc." else profile.vendor
+        val targetW = profile.screenWidth
+        val targetH = profile.screenHeight
         val safeUa = profile.userAgent.replace("'", "\\'")
+        val safePlatform = profile.platform.replace("'", "\\'")
+        val safeVendor = profile.vendor.replace("'", "\\'")
         val safeGpuVendor = profile.webglVendor.replace("'", "\\'")
         val safeGpuRenderer = profile.webglRenderer.replace("'", "\\'")
 
@@ -254,8 +252,8 @@ object SmartWebViewConfigurator {
                         } catch (e) {}
                     };
                     define(navigator, 'userAgent', '$safeUa');
-                    define(navigator, 'platform', '$platform');
-                    define(navigator, 'vendor', '$vendor');
+                    define(navigator, 'platform', '$safePlatform');
+                    define(navigator, 'vendor', '$safeVendor');
                     define(navigator, 'hardwareConcurrency', ${profile.hardwareConcurrency});
                     define(navigator, 'deviceMemory', ${profile.deviceMemory});
                     define(navigator, 'webdriver', false);

@@ -10,6 +10,7 @@ import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
+import android.webkit.WebViewDatabase
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -58,7 +59,8 @@ class MainActivity : AppCompatActivity() {
         val webView: WebView,
         val relay: LocalProxyRelay,
         var assignedProxy: ProxyConfig?,
-        var fingerprintProfile: DeviceFingerprintProfile
+        var fingerprintProfile: DeviceFingerprintProfile,
+        var manualDeviceLocked: Boolean = false
     )
 
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -79,7 +81,7 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         setupModeSpinner()
         setupListeners()
-        appendLog("Web Matrix 2026 Ready. iPhone Viewport, Per-Tab Fingerprint & Auto Cookie Cleaner active.")
+        appendLog("Web Matrix 2026 Ready. Dynamic Viewport + Auto Cookie Cleaner active.")
     }
 
     private fun bindViews() {
@@ -108,6 +110,23 @@ class MainActivity : AppCompatActivity() {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
         spinnerMode.adapter = adapter
+
+        spinnerMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selectedMode = getSelectedViewportMode()
+                if (activeSlots.isNotEmpty()) {
+                    activeSlots.forEach { slot ->
+                        slot.manualDeviceLocked = false
+                        rotateSlotDeviceForMode(slot, selectedMode)
+                        SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, selectedMode, slot.fingerprintProfile)
+                        updateSlotHeader(slot, selectedMode)
+                    }
+                    appendLog("Viewport Mode switched -> ${selectedMode.label}")
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
     }
 
     private fun setupListeners() {
@@ -120,7 +139,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnClearCookies.setOnClickListener {
-            clearAllCookiesAndStorage(manualTrigger = true)
+            clearAllCookiesBeforeLoad(manualTrigger = true) {
+                if (activeSlots.isNotEmpty()) {
+                    val rawUrl = etSmartLinkUrl.text.toString()
+                    if (rawUrl.isNotBlank()) {
+                        val cleanUrl = SmartWebViewConfigurator.normalizeSmartLink(rawUrl)
+                        loadAllSlotsSequentially(cleanUrl, 0)
+                    } else {
+                        activeSlots.forEach { it.webView.reload() }
+                    }
+                }
+            }
         }
 
         btnPasteProxies.setOnClickListener {
@@ -148,23 +177,64 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Clears cookies, cache & DOM storage cleanly before SmartLink loads or on manual button tap.
+     * Picks a fresh device profile & User-Agent matching the active ViewportMode:
+     * - i-Phone: rotates among real iPhone models (iPhone 16 Pro Max, 15 Pro Max, 15 Pro, 14 Pro Max, 14, 13 Pro)
+     * - Mobile (Android): rotates among flagship Android models (Samsung S24 Ultra, S23 Ultra, Z Fold 5, A55, Pixel 9 Pro XL, OnePlus 12, Xiaomi 14 Ultra)
+     * - Responsive: randomly rotates between Android, i-Phone, and Desktop viewports each load
+     * - Desktop: rotates among Desktop Chrome/Safari profiles
      */
-    private fun clearAllCookiesAndStorage(manualTrigger: Boolean = false, onComplete: (() -> Unit)? = null) {
-        val cm = CookieManager.getInstance()
-        cm.removeAllCookies {
-            cm.flush()
-            WebStorage.getInstance().deleteAllData()
-            activeSlots.forEach { slot ->
-                slot.webView.clearCache(true)
-                slot.webView.clearHistory()
+    private fun rotateSlotDeviceForMode(slot: TabSlot, mode: SmartWebViewConfigurator.ViewportMode) {
+        if (slot.manualDeviceLocked) return
+        val category = SmartWebViewConfigurator.resolveEffectiveCategory(mode)
+        val wasEnabled = slot.fingerprintProfile.isRealFingerprintEnabled
+        val prevName = slot.fingerprintProfile.deviceName
+        slot.fingerprintProfile = DeviceFingerprintProfile.randomForCategory(
+            category = category,
+            excludeName = prevName,
+            enabled = wasEnabled
+        )
+    }
+
+    /**
+     * Guaranteed Cookie, Cache & WebStorage wipe before every SmartLink load or manual Clear button click.
+     * Uses both CookieManager callback + safety timeout fallback so it never hangs even if WebView process is idle.
+     */
+    private fun clearAllCookiesBeforeLoad(manualTrigger: Boolean = false, onComplete: () -> Unit) {
+        var completed = false
+        val finishOnce = {
+            if (!completed) {
+                completed = true
+                if (manualTrigger) {
+                    appendLog("Cleared all Cookies, Cache & Session Storage!")
+                    Toast.makeText(this, "Cookies & Session Cleared!", Toast.LENGTH_SHORT).show()
+                }
+                onComplete()
             }
-            if (manualTrigger) {
-                appendLog("Manual Clear Cookies & Storage completed across ${activeSlots.size} slots.")
-                Toast.makeText(this, "All Cookies & Cache Cleared!", Toast.LENGTH_SHORT).show()
-            }
-            onComplete?.invoke()
         }
+
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.removeSessionCookies(null)
+            cm.removeAllCookies {
+                cm.flush()
+                WebStorage.getInstance().deleteAllData()
+                WebViewDatabase.getInstance(this).clearHttpAuthUsernamePassword()
+                activeSlots.forEach { slot ->
+                    slot.webView.clearCache(true)
+                    slot.webView.clearHistory()
+                    slot.webView.clearFormData()
+                }
+                mainHandler.post { finishOnce() }
+            }
+            cm.flush()
+        } catch (e: Exception) {
+            appendLog("Cookie clear note: ${e.message}")
+            finishOnce()
+        }
+
+        // Safety fallback in case Chromium callback is delayed on certain Android versions
+        mainHandler.postDelayed({ finishOnce() }, 350L)
     }
 
     private fun showPasteProxyDialog() {
@@ -195,15 +265,9 @@ class MainActivity : AppCompatActivity() {
         tvStatusPool.text = if (proxyPool.isEmpty()) "PROXY: Direct" else "PROXY: ${proxyPool.size} IPs Active"
         appendLog("Loaded ${proxyPool.size} unique proxies into pool.")
 
-        // Re-apply Viewport Mode to any active slots so adding >2 proxies never resets viewport scaling
         val currentMode = getSelectedViewportMode()
         activeSlots.forEach { slot ->
-            SmartWebViewConfigurator.applyViewportAndProfile(
-                slot.webView,
-                slot.slotNumber,
-                currentMode,
-                slot.fingerprintProfile
-            )
+            SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, currentMode, slot.fingerprintProfile)
             updateSlotHeader(slot, currentMode)
         }
     }
@@ -218,7 +282,7 @@ class MainActivity : AppCompatActivity() {
         val tabCount = (etTabCount.text.toString().toIntOrNull() ?: 1).coerceIn(1, 20)
         val reloadSec = (etReloadSec.text.toString().toLongOrNull() ?: 30L).coerceAtLeast(5L)
         val rotateSec = (etRotateSec.text.toString().toLongOrNull() ?: 30L).coerceAtLeast(10L)
-        val mode = getSelectedViewportMode()
+        val initialMode = getSelectedViewportMode()
 
         stopAllTabs()
 
@@ -245,11 +309,8 @@ class MainActivity : AppCompatActivity() {
             val btnClose = slotView.findViewById<TextView>(R.id.btnSlotClose)
             val webViewHost = slotView.findViewById<FrameLayout>(R.id.webViewHost)
 
-            val profile = DeviceFingerprintProfile.createForSlot(
-                slotIndex = i,
-                forceIphone = (mode == SmartWebViewConfigurator.ViewportMode.IPHONE),
-                enabled = true
-            )
+            val category = SmartWebViewConfigurator.resolveEffectiveCategory(initialMode)
+            val profile = DeviceFingerprintProfile.randomForCategory(category = category, enabled = true)
 
             val webView = WebView(this)
             webViewHost.addView(
@@ -275,7 +336,7 @@ class MainActivity : AppCompatActivity() {
             SmartWebViewConfigurator.configure(
                 webView = webView,
                 slotNumber = slotNum,
-                mode = mode,
+                getMode = { getSelectedViewportMode() },
                 getProfile = { slot.fingerprintProfile },
                 onLog = { msg -> appendLog(msg) },
                 onPageLoaded = {
@@ -283,27 +344,31 @@ class MainActivity : AppCompatActivity() {
                 }
             )
 
-            updateSlotHeader(slot, mode)
+            updateSlotHeader(slot, initialMode)
 
-            // Per-Tab Device Name selector dialog
             tvDeviceBadge.setOnClickListener {
-                showDevicePickerDialog(slot, mode, cleanUrl)
+                showDevicePickerDialog(slot, cleanUrl)
             }
 
-            // Per-Tab Real Fingerprint ON/OFF toggle
             btnFingerprintToggle.setOnClickListener {
                 val nextState = !slot.fingerprintProfile.isRealFingerprintEnabled
                 slot.fingerprintProfile = slot.fingerprintProfile.copy(isRealFingerprintEnabled = nextState)
-                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, slot.slotNumber, mode, slot.fingerprintProfile)
-                updateSlotHeader(slot, mode)
+                val curMode = getSelectedViewportMode()
+                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
+                updateSlotHeader(slot, curMode)
                 appendLog("Slot ${slot.slotNumber} Real Fingerprint -> ${if (nextState) "ON" else "OFF"} (${slot.fingerprintProfile.deviceName})")
-                slot.webView.reload()
+                clearAllCookiesBeforeLoad(manualTrigger = false) {
+                    slot.webView.loadUrl(cleanUrl)
+                }
             }
 
             btnReload.setOnClickListener {
-                appendLog("Manual reload Slot $slotNum (Clearing Cookies first) -> $cleanUrl")
-                clearAllCookiesAndStorage(manualTrigger = false) {
-                    SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, slot.slotNumber, mode, slot.fingerprintProfile)
+                val curMode = getSelectedViewportMode()
+                rotateSlotDeviceForMode(slot, curMode)
+                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
+                updateSlotHeader(slot, curMode)
+                appendLog("Slot $slotNum Auto-Clearing Cookies -> Opening fresh SmartLink (${slot.fingerprintProfile.deviceName})")
+                clearAllCookiesBeforeLoad(manualTrigger = false) {
                     slot.webView.loadUrl(cleanUrl)
                 }
             }
@@ -318,41 +383,47 @@ class MainActivity : AppCompatActivity() {
 
         tvStatusTabs.text = "TABS: ${activeSlots.size}"
 
-        // Auto-clear cookies before loading SmartLink across slots with staggered delay
-        clearAllCookiesAndStorage(manualTrigger = false) {
-            appendLog("Auto-cleared cookies before SmartLink wave.")
-            applyRoutingAndLoad(cleanUrl, mode)
+        // Clear cookies first, then open fresh SmartLink across all slots
+        clearAllCookiesBeforeLoad(manualTrigger = false) {
+            appendLog("Cookies auto-cleared -> Opening fresh SmartLink wave...")
+            applyRoutingAndLoad(cleanUrl)
         }
-        scheduleTimers(cleanUrl, reloadSec, rotateSec, mode)
+        scheduleTimers(cleanUrl, reloadSec, rotateSec)
     }
 
-    private fun showDevicePickerDialog(
-        slot: TabSlot,
-        mode: SmartWebViewConfigurator.ViewportMode,
-        cleanUrl: String
-    ) {
+    private fun showDevicePickerDialog(slot: TabSlot, cleanUrl: String) {
         val names = DeviceFingerprintProfile.allDeviceNames().toTypedArray()
         val currentIdx = names.indexOfFirst { it.equals(slot.fingerprintProfile.deviceName, ignoreCase = true) }.coerceAtLeast(0)
 
         AlertDialog.Builder(this)
-            .setTitle("Slot ${slot.slotNumber} · Select Device Name & Fingerprint")
+            .setTitle("Slot ${slot.slotNumber} · Select Device & User-Agent")
             .setSingleChoiceItems(names, currentIdx) { dialog, which ->
                 val chosenName = names[which]
                 val wasEnabled = slot.fingerprintProfile.isRealFingerprintEnabled
                 slot.fingerprintProfile = DeviceFingerprintProfile.createByName(chosenName, wasEnabled)
-                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, slot.slotNumber, mode, slot.fingerprintProfile)
-                updateSlotHeader(slot, mode)
-                appendLog("Slot ${slot.slotNumber} switched device -> $chosenName")
+                slot.manualDeviceLocked = true
+                val curMode = getSelectedViewportMode()
+                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
+                updateSlotHeader(slot, curMode)
+                appendLog("Slot ${slot.slotNumber} locked device -> $chosenName")
                 dialog.dismiss()
-                clearAllCookiesAndStorage(manualTrigger = false) {
+                clearAllCookiesBeforeLoad(manualTrigger = false) {
                     slot.webView.loadUrl(cleanUrl)
                 }
+            }
+            .setNeutralButton("AUTO ROTATE") { dialog, _ ->
+                slot.manualDeviceLocked = false
+                val curMode = getSelectedViewportMode()
+                rotateSlotDeviceForMode(slot, curMode)
+                SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
+                updateSlotHeader(slot, curMode)
+                dialog.dismiss()
             }
             .setNegativeButton("CANCEL", null)
             .show()
     }
 
-    private fun applyRoutingAndLoad(url: String, mode: SmartWebViewConfigurator.ViewportMode) {
+    private fun applyRoutingAndLoad(url: String) {
         if (activeSlots.isEmpty()) return
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
@@ -366,24 +437,24 @@ class MainActivity : AppCompatActivity() {
                 proxyExecutor
             ) {
                 mainHandler.post {
-                    loadAllSlotsSequentially(url, 0, mode)
+                    loadAllSlotsSequentially(url, 0)
                 }
             }
         } else {
-            loadAllSlotsSequentially(url, 0, mode)
+            loadAllSlotsSequentially(url, 0)
         }
     }
 
-    /**
-     * Loads SmartLink across slots sequentially with a staggered delay (1.8 seconds per slot)
-     * and enforces the active Viewport + Per-Tab Fingerprint profile on every load.
-     */
-    private fun loadAllSlotsSequentially(url: String, index: Int, mode: SmartWebViewConfigurator.ViewportMode) {
+    private fun loadAllSlotsSequentially(url: String, index: Int) {
         if (index >= activeSlots.size) return
         val slot = activeSlots[index]
-        val staggerDelayMs = 1800L // 1.8s staggered delay between slots to prevent proxy/SmartLink overload
+        val staggerDelayMs = 1800L
+        val curMode = getSelectedViewportMode()
 
-        SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, slot.slotNumber, mode, slot.fingerprintProfile)
+        // Rotate User-Agent / Device & Viewport according to active Viewport Mode on every fresh load
+        rotateSlotDeviceForMode(slot, curMode)
+        SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
+        updateSlotHeader(slot, curMode)
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) && slot.relay.localPort > 0) {
             val config = WebKitProxyConfig.Builder()
@@ -391,34 +462,29 @@ class MainActivity : AppCompatActivity() {
                 .build()
             ProxyController.getInstance().setProxyOverride(config, proxyExecutor) {
                 mainHandler.post {
-                    appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
+                    appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening fresh SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
                     slot.webView.loadUrl(url)
                     mainHandler.postDelayed({
-                        loadAllSlotsSequentially(url, index + 1, mode)
+                        loadAllSlotsSequentially(url, index + 1)
                     }, staggerDelayMs)
                 }
             }
         } else {
-            appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
+            appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening fresh SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
             slot.webView.loadUrl(url)
             mainHandler.postDelayed({
-                loadAllSlotsSequentially(url, index + 1, mode)
+                loadAllSlotsSequentially(url, index + 1)
             }, staggerDelayMs)
         }
     }
 
-    private fun scheduleTimers(
-        url: String,
-        reloadSec: Long,
-        rotateSec: Long,
-        mode: SmartWebViewConfigurator.ViewportMode
-    ) {
+    private fun scheduleTimers(url: String, reloadSec: Long, rotateSec: Long) {
         reloadRunnable = object : Runnable {
             override fun run() {
                 if (activeSlots.isEmpty()) return
-                clearAllCookiesAndStorage(manualTrigger = false) {
-                    appendLog("Auto-Cleared Cookies -> Reloading ${activeSlots.size} SmartLink tabs (staggered)...")
-                    loadAllSlotsSequentially(url, 0, mode)
+                clearAllCookiesBeforeLoad(manualTrigger = false) {
+                    appendLog("Auto-Cleared Cookies -> Reloading ${activeSlots.size} tabs with fresh UA/Viewport...")
+                    loadAllSlotsSequentially(url, 0)
                 }
                 mainHandler.postDelayed(this, reloadSec * 1000L)
             }
@@ -429,16 +495,17 @@ class MainActivity : AppCompatActivity() {
             override fun run() {
                 if (activeSlots.isEmpty()) return
                 if (proxyPool.isNotEmpty()) {
+                    val curMode = getSelectedViewportMode()
                     globalRotationOffset = (globalRotationOffset + activeSlots.size) % proxyPool.size
                     activeSlots.forEachIndexed { idx, slot ->
                         val nextProxy = proxyPool[(idx + globalRotationOffset) % proxyPool.size]
                         slot.assignedProxy = nextProxy
                         slot.relay.upstream = nextProxy
-                        updateSlotHeader(slot, mode)
+                        updateSlotHeader(slot, curMode)
                     }
-                    clearAllCookiesAndStorage(manualTrigger = false) {
-                        appendLog("Rotated unique IPs & Cleared Cookies across ${activeSlots.size} tabs!")
-                        loadAllSlotsSequentially(url, 0, mode)
+                    clearAllCookiesBeforeLoad(manualTrigger = false) {
+                        appendLog("Rotated unique IPs & Cleared Cookies -> Loading fresh SmartLink!")
+                        loadAllSlotsSequentially(url, 0)
                     }
                 }
                 mainHandler.postDelayed(this, rotateSec * 1000L)
@@ -449,7 +516,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSlotHeader(slot: TabSlot, mode: SmartWebViewConfigurator.ViewportMode) {
         val ipText = slot.assignedProxy?.displayLabel() ?: "Direct"
-        slot.tvTitle.text = "# Slot ${slot.slotNumber} · ${mode.label} · IP: $ipText"
+        val effectiveLabel = if (mode == SmartWebViewConfigurator.ViewportMode.RESPONSIVE) {
+            "Auto:${slot.fingerprintProfile.category.name}"
+        } else {
+            mode.label
+        }
+        slot.tvTitle.text = "# Slot ${slot.slotNumber} · $effectiveLabel · IP: $ipText"
         slot.tvDeviceBadge.text = "📱 ${slot.fingerprintProfile.deviceName}"
         val fpOn = slot.fingerprintProfile.isRealFingerprintEnabled
         slot.btnFingerprintToggle.text = if (fpOn) "FP: ON" else "FP: OFF"
