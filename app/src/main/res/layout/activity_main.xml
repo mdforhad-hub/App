@@ -19,7 +19,7 @@
             android:layout_weight="1"
             android:text="Web Matrix 2026 [SmartLink + Per-Tab IP]"
             android:textColor="#FFFFFF"
-            android:textSize="16sp"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
         <TextView
@@ -209,7 +209,7 @@
                     </LinearLayout>
                 </LinearLayout>
 
-                <!-- Row 3: TABS COUNT + START (+) + STOP -->
+                <!-- Row 3: TABS COUNT + START + STOP + CLEAR COOKIES -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -226,7 +226,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="TABS COUNT (1 IP PER TAB)"
+                            android:text="TABS COUNT"
                             android:textColor="#81C784"
                             android:textSize="10sp"
                             android:textStyle="bold" />
@@ -246,24 +246,38 @@
 
                     <Button
                         android:id="@+id/btnStartTabs"
-                        android:layout_width="76dp"
+                        android:layout_width="68dp"
                         android:layout_height="42dp"
-                        android:layout_marginStart="8dp"
+                        android:layout_marginStart="6dp"
                         android:backgroundTint="#1976D2"
+                        android:paddingHorizontal="4dp"
                         android:text="START"
                         android:textColor="#FFFFFF"
-                        android:textSize="12sp"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
 
                     <Button
                         android:id="@+id/btnStopAll"
-                        android:layout_width="68dp"
+                        android:layout_width="62dp"
                         android:layout_height="42dp"
-                        android:layout_marginStart="6dp"
+                        android:layout_marginStart="5dp"
                         android:backgroundTint="#C62828"
+                        android:paddingHorizontal="4dp"
                         android:text="STOP"
                         android:textColor="#FFFFFF"
-                        android:textSize="12sp"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnClearCookies"
+                        android:layout_width="86dp"
+                        android:layout_height="42dp"
+                        android:layout_marginStart="5dp"
+                        android:backgroundTint="#EF6C00"
+                        android:paddingHorizontal="4dp"
+                        android:text="CLEAR COOKIES"
+                        android:textColor="#FFFFFF"
+                        android:textSize="10sp"
                         android:textStyle="bold" />
                 </LinearLayout>
 
@@ -308,7 +322,7 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Dynamic Tabs Container (Grid / Stack of Isolated WebView Slots) -->
+            <!-- Dynamic Tabs Container -->
             <LinearLayout
                 android:id="@+id/tabsContainer"
                 android:layout_width="match_parent"

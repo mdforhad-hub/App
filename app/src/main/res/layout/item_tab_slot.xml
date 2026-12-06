@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="340dp"
+    android:layout_height="365dp"
     android:layout_marginBottom="10dp"
     android:background="@drawable/bg_box_green"
     android:orientation="vertical"
     android:padding="3dp">
 
-    <!-- Slot Header -->
+    <!-- Row 1: Slot Header -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="34dp"
+        android:layout_height="30dp"
         android:background="#0F171E"
         android:gravity="center_vertical"
         android:orientation="horizontal"
@@ -31,22 +31,60 @@
 
         <TextView
             android:id="@+id/btnSlotReload"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
             android:gravity="center"
             android:text="↻"
             android:textColor="#00E676"
-            android:textSize="16sp"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnSlotClose"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
             android:gravity="center"
             android:text="✕"
             android:textColor="#FF5252"
-            android:textSize="14sp"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Row 2: Per-Tab Device Name & Real Fingerprint Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="28dp"
+        android:background="#131E27"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="8dp">
+
+        <TextView
+            android:id="@+id/tvSlotDeviceBadge"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="@drawable/bg_pill_green"
+            android:ellipsize="end"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="2dp"
+            android:singleLine="true"
+            android:text="📱 iPhone 15 Pro Max"
+            android:textColor="#40C4FF"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnSlotFingerprint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_green"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="2dp"
+            android:text="FP: ON"
+            android:textColor="#00E676"
+            android:textSize="10sp"
             android:textStyle="bold" />
     </LinearLayout>
 

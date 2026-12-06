@@ -12,14 +12,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Per-Tab Local HTTP/HTTPS CONNECT Tunnel Relay.
- * Each Tab/Slot gets its own local port (127.0.0.1:localPort) bound to a specific upstream SOCKS5 or HTTP proxy IP.
- * This solves:
- * 1) Android WebView lack of SOCKS5 username/password authentication.
- * 2) Per-Tab unique IP isolation (each WebView targets its own local relay port or isolated proxy route).
- * 3) Prevents net::ERR_CONNECTION_RESET caused by malformed proxy handshakes.
- */
 class LocalProxyRelay(
     @Volatile var upstream: ProxyConfig?
 ) {
@@ -31,15 +23,20 @@ class LocalProxyRelay(
         get() = serverSocket?.localPort ?: -1
 
     fun start(): Int {
-        if (running.get()) return localPort
-        val ss = ServerSocket(0) // OS assigns free port
+        if (running.get() && serverSocket != null && !serverSocket!!.isClosed) {
+            return localPort
+        }
+        val ss = ServerSocket()
+        ss.reuseAddress = true
+        ss.bind(InetSocketAddress("127.0.0.1", 0))
         serverSocket = ss
         running.set(true)
         executor.execute {
             while (running.get() && !ss.isClosed) {
                 try {
                     val client = ss.accept()
-                    client.soTimeout = 25000
+                    client.soTimeout = 35000
+                    client.tcpNoDelay = true
                     executor.execute { handleClient(client) }
                 } catch (_: Exception) {
                 }
@@ -50,18 +47,17 @@ class LocalProxyRelay(
 
     fun stop() {
         running.set(false)
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
-        executor.shutdownNow()
+        try { serverSocket?.close() } catch (_: Exception) {}
+        try { executor.shutdownNow() } catch (_: Exception) {}
     }
 
     private fun handleClient(client: Socket) {
         var remote: Socket? = null
+        var clientOut: OutputStream? = null
+        var headersSentToClient = false
         try {
             val clientIn = client.getInputStream()
-            val clientOut = client.getOutputStream()
+            clientOut = client.getOutputStream()
 
             val headerBytes = readHttpHeaders(clientIn)
             if (headerBytes.isEmpty()) {
@@ -85,7 +81,6 @@ class LocalProxyRelay(
                 targetHost = hp[0]
                 targetPort = hp.getOrNull(1)?.toIntOrNull() ?: 443
             } else {
-                // Absolute URI: http://example.com/path
                 val withoutProto = target.removePrefix("http://").removePrefix("https://")
                 val hostPart = withoutProto.substringBefore("/")
                 val hp = hostPart.split(":")
@@ -95,33 +90,37 @@ class LocalProxyRelay(
 
             val proxy = upstream
             if (proxy == null) {
-                // Direct connection
                 remote = Socket()
-                remote.connect(InetSocketAddress(targetHost, targetPort), 15000)
-                remote.soTimeout = 25000
+                remote.tcpNoDelay = true
+                remote.connect(InetSocketAddress(targetHost, targetPort), 18000)
+                remote.soTimeout = 35000
                 if (method == "CONNECT") {
                     clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
                     clientOut.flush()
+                    headersSentToClient = true
                 } else {
                     val rewritten = rewriteRequestHeaders(headerStr)
                     remote.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
                     remote.getOutputStream().flush()
+                    headersSentToClient = true
                 }
             } else if (proxy.type == "SOCKS5") {
                 remote = connectViaSocks5(proxy, targetHost, targetPort)
                 if (method == "CONNECT") {
                     clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
                     clientOut.flush()
+                    headersSentToClient = true
                 } else {
                     val rewritten = rewriteRequestHeaders(headerStr)
                     remote.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
                     remote.getOutputStream().flush()
+                    headersSentToClient = true
                 }
             } else {
-                // Upstream HTTP Proxy
                 remote = Socket()
-                remote.connect(InetSocketAddress(proxy.host, proxy.port), 15000)
-                remote.soTimeout = 25000
+                remote.tcpNoDelay = true
+                remote.connect(InetSocketAddress(proxy.host, proxy.port), 18000)
+                remote.soTimeout = 35000
                 val authHeader = if (!proxy.username.isNullOrEmpty()) {
                     val token = Base64.getEncoder().encodeToString(
                         "${proxy.username}:${proxy.password ?: ""}".toByteArray(StandardCharsets.UTF_8)
@@ -132,9 +131,9 @@ class LocalProxyRelay(
                 val injectedHeaders = injectProxyAuth(headerStr, authHeader)
                 remote.getOutputStream().write(injectedHeaders.toByteArray(StandardCharsets.ISO_8859_1))
                 remote.getOutputStream().flush()
+                headersSentToClient = true
             }
 
-            // Bidirectional stream pipe
             val rIn = remote.getInputStream()
             val rOut = remote.getOutputStream()
 
@@ -145,6 +144,14 @@ class LocalProxyRelay(
             t1.join()
             t2.join()
         } catch (_: Exception) {
+            if (!headersSentToClient && clientOut != null) {
+                try {
+                    val errResp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    clientOut.write(errResp.toByteArray(StandardCharsets.ISO_8859_1))
+                    clientOut.flush()
+                } catch (_: Exception) {
+                }
+            }
         } finally {
             try { client.close() } catch (_: Exception) {}
             try { remote?.close() } catch (_: Exception) {}
@@ -153,8 +160,9 @@ class LocalProxyRelay(
 
     private fun connectViaSocks5(proxy: ProxyConfig, targetHost: String, targetPort: Int): Socket {
         val sock = Socket()
-        sock.connect(InetSocketAddress(proxy.host, proxy.port), 15000)
-        sock.soTimeout = 25000
+        sock.tcpNoDelay = true
+        sock.connect(InetSocketAddress(proxy.host, proxy.port), 18000)
+        sock.soTimeout = 35000
         val out = sock.getOutputStream()
         val inp = sock.getInputStream()
 
@@ -193,13 +201,12 @@ class LocalProxyRelay(
             }
         }
 
-        // CONNECT with Domain Name (ATYP = 0x03) so DNS resolves remotely on proxy IP (prevents DNS leak!)
         val hostBytes = targetHost.toByteArray(StandardCharsets.UTF_8)
         val req = ByteArray(7 + hostBytes.size)
         req[0] = 0x05
-        req[1] = 0x01 // CONNECT
-        req[2] = 0x00 // RSV
-        req[3] = 0x03 // DOMAINNAME
+        req[1] = 0x01
+        req[2] = 0x00
+        req[3] = 0x03
         req[4] = hostBytes.size.toByte()
         System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
         req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
@@ -209,7 +216,7 @@ class LocalProxyRelay(
 
         val repVer = inp.read()
         val repCode = inp.read()
-        inp.read() // RSV
+        inp.read()
         val atyp = inp.read()
         if (repVer != 5 || repCode != 0x00) {
             sock.close()
@@ -223,7 +230,7 @@ class LocalProxyRelay(
             }
             0x04 -> inp.readNBytesCompat(16)
         }
-        inp.readNBytesCompat(2) // bound port
+        inp.readNBytesCompat(2)
         return sock
     }
 
@@ -279,7 +286,7 @@ class LocalProxyRelay(
     }
 
     private fun pipe(inp: InputStream, out: OutputStream) {
-        val buf = ByteArray(8192)
+        val buf = ByteArray(16384)
         try {
             while (true) {
                 val n = inp.read(buf)
