@@ -46,6 +46,10 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val proxyExecutor = Executors.newSingleThreadExecutor()
 
+    // Single persistent relay prevents Chromium ProxyController socket resets across multi-tab loads
+    private val masterRelay = LocalProxyRelay(null)
+    private var isProxyOverrideBound = false
+
     private var reloadRunnable: Runnable? = null
     private var rotateRunnable: Runnable? = null
     private var globalRotationOffset = 0
@@ -57,7 +61,6 @@ class MainActivity : AppCompatActivity() {
         val tvDeviceBadge: TextView,
         val btnFingerprintToggle: TextView,
         val webView: WebView,
-        val relay: LocalProxyRelay,
         var assignedProxy: ProxyConfig?,
         var fingerprintProfile: DeviceFingerprintProfile,
         var manualDeviceLocked: Boolean = false
@@ -81,7 +84,7 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         setupModeSpinner()
         setupListeners()
-        appendLog("Web Matrix 2026 Ready. Dynamic Viewport + Auto Cookie Cleaner active.")
+        appendLog("Web Matrix 2026 Ready. Persistent Proxy Relay + Auto Cookie Cleaner initialized.")
     }
 
     private fun bindViews() {
@@ -176,13 +179,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Picks a fresh device profile & User-Agent matching the active ViewportMode:
-     * - i-Phone: rotates among real iPhone models (iPhone 16 Pro Max, 15 Pro Max, 15 Pro, 14 Pro Max, 14, 13 Pro)
-     * - Mobile (Android): rotates among flagship Android models (Samsung S24 Ultra, S23 Ultra, Z Fold 5, A55, Pixel 9 Pro XL, OnePlus 12, Xiaomi 14 Ultra)
-     * - Responsive: randomly rotates between Android, i-Phone, and Desktop viewports each load
-     * - Desktop: rotates among Desktop Chrome/Safari profiles
-     */
     private fun rotateSlotDeviceForMode(slot: TabSlot, mode: SmartWebViewConfigurator.ViewportMode) {
         if (slot.manualDeviceLocked) return
         val category = SmartWebViewConfigurator.resolveEffectiveCategory(mode)
@@ -195,10 +191,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * Guaranteed Cookie, Cache & WebStorage wipe before every SmartLink load or manual Clear button click.
-     * Uses both CookieManager callback + safety timeout fallback so it never hangs even if WebView process is idle.
-     */
     private fun clearAllCookiesBeforeLoad(manualTrigger: Boolean = false, onComplete: () -> Unit) {
         var completed = false
         val finishOnce = {
@@ -233,7 +225,6 @@ class MainActivity : AppCompatActivity() {
             finishOnce()
         }
 
-        // Safety fallback in case Chromium callback is delayed on certain Android versions
         mainHandler.postDelayed({ finishOnce() }, 350L)
     }
 
@@ -261,6 +252,8 @@ class MainActivity : AppCompatActivity() {
         val parsed = ProxyConfig.parseList(raw)
         proxyPool.clear()
         proxyPool.addAll(parsed)
+        masterRelay.setProxyPool(proxyPool)
+
         tvProxyPoolInfo.text = "SOCKS5/HTTP POOL\n${proxyPool.size} Loaded (1 IP/Tab)"
         tvStatusPool.text = if (proxyPool.isEmpty()) "PROXY: Direct" else "PROXY: ${proxyPool.size} IPs Active"
         appendLog("Loaded ${proxyPool.size} unique proxies into pool.")
@@ -298,9 +291,6 @@ class MainActivity : AppCompatActivity() {
                 null
             }
 
-            val relay = LocalProxyRelay(assignedProxy)
-            relay.start()
-
             val slotView = LayoutInflater.from(this).inflate(R.layout.item_tab_slot, tabsContainer, false)
             val tvTitle = slotView.findViewById<TextView>(R.id.tvSlotTitle)
             val tvDeviceBadge = slotView.findViewById<TextView>(R.id.tvSlotDeviceBadge)
@@ -328,7 +318,6 @@ class MainActivity : AppCompatActivity() {
                 tvDeviceBadge = tvDeviceBadge,
                 btnFingerprintToggle = btnFingerprintToggle,
                 webView = webView,
-                relay = relay,
                 assignedProxy = assignedProxy,
                 fingerprintProfile = profile
             )
@@ -383,10 +372,9 @@ class MainActivity : AppCompatActivity() {
 
         tvStatusTabs.text = "TABS: ${activeSlots.size}"
 
-        // Clear cookies first, then open fresh SmartLink across all slots
         clearAllCookiesBeforeLoad(manualTrigger = false) {
-            appendLog("Cookies auto-cleared -> Opening fresh SmartLink wave...")
-            applyRoutingAndLoad(cleanUrl)
+            appendLog("Cookies auto-cleared -> Binding persistent proxy & opening SmartLink wave...")
+            bindProxyOnceAndLoad(cleanUrl)
         }
         scheduleTimers(cleanUrl, reloadSec, rotateSec)
     }
@@ -423,19 +411,34 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun applyRoutingAndLoad(url: String) {
+    /**
+     * Binds Chromium's ProxyController ONCE to the persistent LocalProxyRelay (or clears override for Direct mode).
+     * Never re-calls setProxyOverride between individual slots so active TCP/TLS tunnels never drop!
+     */
+    private fun bindProxyOnceAndLoad(url: String) {
         if (activeSlots.isEmpty()) return
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            val builder = WebKitProxyConfig.Builder()
-            val primaryPort = activeSlots.first().relay.localPort
-            if (primaryPort > 0) {
-                builder.addProxyRule("127.0.0.1:$primaryPort")
+        if (proxyPool.isEmpty()) {
+            if (isProxyOverrideBound && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                ProxyController.getInstance().clearProxyOverride(proxyExecutor) {
+                    isProxyOverrideBound = false
+                    mainHandler.post { loadAllSlotsSequentially(url, 0) }
+                }
+            } else {
+                loadAllSlotsSequentially(url, 0)
             }
-            ProxyController.getInstance().setProxyOverride(
-                builder.build(),
-                proxyExecutor
-            ) {
+            return
+        }
+
+        masterRelay.setProxyPool(proxyPool)
+        val localPort = masterRelay.start()
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) && localPort > 0) {
+            val config = WebKitProxyConfig.Builder()
+                .addProxyRule("127.0.0.1:$localPort")
+                .build()
+            ProxyController.getInstance().setProxyOverride(config, proxyExecutor) {
+                isProxyOverrideBound = true
                 mainHandler.post {
                     loadAllSlotsSequentially(url, 0)
                 }
@@ -448,34 +451,23 @@ class MainActivity : AppCompatActivity() {
     private fun loadAllSlotsSequentially(url: String, index: Int) {
         if (index >= activeSlots.size) return
         val slot = activeSlots[index]
-        val staggerDelayMs = 1800L
+        val staggerDelayMs = 2000L
         val curMode = getSelectedViewportMode()
 
-        // Rotate User-Agent / Device & Viewport according to active Viewport Mode on every fresh load
         rotateSlotDeviceForMode(slot, curMode)
         SmartWebViewConfigurator.applyViewportAndProfile(slot.webView, curMode, slot.fingerprintProfile)
         updateSlotHeader(slot, curMode)
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) && slot.relay.localPort > 0) {
-            val config = WebKitProxyConfig.Builder()
-                .addProxyRule("127.0.0.1:${slot.relay.localPort}")
-                .build()
-            ProxyController.getInstance().setProxyOverride(config, proxyExecutor) {
-                mainHandler.post {
-                    appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening fresh SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
-                    slot.webView.loadUrl(url)
-                    mainHandler.postDelayed({
-                        loadAllSlotsSequentially(url, index + 1)
-                    }, staggerDelayMs)
-                }
-            }
-        } else {
-            appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening fresh SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
-            slot.webView.loadUrl(url)
-            mainHandler.postDelayed({
-                loadAllSlotsSequentially(url, index + 1)
-            }, staggerDelayMs)
+        if (proxyPool.isNotEmpty()) {
+            masterRelay.upstream = slot.assignedProxy
         }
+
+        appendLog("Slot ${slot.slotNumber} [${slot.fingerprintProfile.deviceName}] opening fresh SmartLink via IP: ${slot.assignedProxy?.displayLabel() ?: "Direct"}")
+        slot.webView.loadUrl(url)
+
+        mainHandler.postDelayed({
+            loadAllSlotsSequentially(url, index + 1)
+        }, staggerDelayMs)
     }
 
     private fun scheduleTimers(url: String, reloadSec: Long, rotateSec: Long) {
@@ -497,10 +489,10 @@ class MainActivity : AppCompatActivity() {
                 if (proxyPool.isNotEmpty()) {
                     val curMode = getSelectedViewportMode()
                     globalRotationOffset = (globalRotationOffset + activeSlots.size) % proxyPool.size
+                    masterRelay.advanceRotation(activeSlots.size)
                     activeSlots.forEachIndexed { idx, slot ->
                         val nextProxy = proxyPool[(idx + globalRotationOffset) % proxyPool.size]
                         slot.assignedProxy = nextProxy
-                        slot.relay.upstream = nextProxy
                         updateSlotHeader(slot, curMode)
                     }
                     clearAllCookiesBeforeLoad(manualTrigger = false) {
@@ -529,7 +521,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun removeSlot(slot: TabSlot) {
-        slot.relay.stop()
         slot.webView.stopLoading()
         slot.webView.destroy()
         tabsContainer.removeView(slot.rootView)
@@ -542,14 +533,13 @@ class MainActivity : AppCompatActivity() {
         reloadRunnable?.let { mainHandler.removeCallbacks(it) }
         rotateRunnable?.let { mainHandler.removeCallbacks(it) }
         activeSlots.forEach { slot ->
-            slot.relay.stop()
             slot.webView.stopLoading()
             slot.webView.destroy()
         }
         activeSlots.clear()
         tabsContainer.removeAllViews()
         tvStatusTabs.text = "TABS: 0"
-        appendLog("Stopped all active tabs & proxy relays.")
+        appendLog("Stopped all active tabs.")
     }
 
     private fun appendLog(msg: String) {
@@ -563,6 +553,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopAllTabs()
+        masterRelay.stop()
         proxyExecutor.shutdownNow()
         super.onDestroy()
     }

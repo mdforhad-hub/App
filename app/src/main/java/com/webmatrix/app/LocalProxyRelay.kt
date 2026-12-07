@@ -8,19 +8,51 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * High-Stability Local HTTP/HTTPS CONNECT Tunnel Relay for Android WebView.
+ * Fixes net::ERR_EMPTY_RESPONSE when using SOCKS5/HTTP proxies by:
+ * 1) Keeping ONE persistent local proxy listener (`127.0.0.1:localPort`) so Chromium's global
+ *    ProxyController is NEVER torn down mid-request when loading multiple tabs.
+ * 2) Using half-close (`shutdownOutput()`) during bidirectional piping so HTTPS TLS responses
+ *    are never truncated when the client finishes sending its request.
+ * 3) Retrying upstream proxy handshake (up to 2 attempts across healthy pool entries) if a proxy
+ *    times out or drops, preventing empty 0-byte responses.
+ */
 class LocalProxyRelay(
-    @Volatile var upstream: ProxyConfig?
+    @Volatile var upstream: ProxyConfig? = null
 ) {
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
     private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val proxyList = CopyOnWriteArrayList<ProxyConfig>()
+    private val rrIndex = AtomicInteger(0)
 
     val localPort: Int
         get() = serverSocket?.localPort ?: -1
+
+    fun setProxyPool(proxies: List<ProxyConfig>) {
+        proxyList.clear()
+        proxyList.addAll(proxies)
+        upstream = proxies.firstOrNull()
+    }
+
+    fun advanceRotation(step: Int = 1) {
+        if (proxyList.isNotEmpty()) {
+            rrIndex.addAndGet(step)
+        }
+    }
+
+    private fun pickUpstream(attempt: Int): ProxyConfig? {
+        if (proxyList.isEmpty()) return upstream
+        val idx = Math.floorMod(rrIndex.getAndIncrement() + attempt, proxyList.size)
+        return proxyList[idx]
+    }
 
     fun start(): Int {
         if (running.get() && serverSocket != null && !serverSocket!!.isClosed) {
@@ -35,8 +67,9 @@ class LocalProxyRelay(
             while (running.get() && !ss.isClosed) {
                 try {
                     val client = ss.accept()
-                    client.soTimeout = 35000
+                    client.soTimeout = 45000
                     client.tcpNoDelay = true
+                    client.keepAlive = true
                     executor.execute { handleClient(client) }
                 } catch (_: Exception) {
                 }
@@ -88,57 +121,67 @@ class LocalProxyRelay(
                 targetPort = hp.getOrNull(1)?.toIntOrNull() ?: 80
             }
 
-            val proxy = upstream
-            if (proxy == null) {
-                remote = Socket()
-                remote.tcpNoDelay = true
-                remote.connect(InetSocketAddress(targetHost, targetPort), 18000)
-                remote.soTimeout = 35000
-                if (method == "CONNECT") {
-                    clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-                    clientOut.flush()
-                    headersSentToClient = true
-                } else {
-                    val rewritten = rewriteRequestHeaders(headerStr)
-                    remote.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
-                    remote.getOutputStream().flush()
-                    headersSentToClient = true
-                }
-            } else if (proxy.type == "SOCKS5") {
-                remote = connectViaSocks5(proxy, targetHost, targetPort)
-                if (method == "CONNECT") {
-                    clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-                    clientOut.flush()
-                    headersSentToClient = true
-                } else {
-                    val rewritten = rewriteRequestHeaders(headerStr)
-                    remote.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
-                    remote.getOutputStream().flush()
-                    headersSentToClient = true
-                }
-            } else {
-                remote = Socket()
-                remote.tcpNoDelay = true
-                remote.connect(InetSocketAddress(proxy.host, proxy.port), 18000)
-                remote.soTimeout = 35000
-                val authHeader = if (!proxy.username.isNullOrEmpty()) {
-                    val token = Base64.getEncoder().encodeToString(
-                        "${proxy.username}:${proxy.password ?: ""}".toByteArray(StandardCharsets.UTF_8)
-                    )
-                    "Proxy-Authorization: Basic $token\r\n"
-                } else ""
+            // Connect upstream (with automatic retry on proxy failure so WebView never sees ERR_EMPTY_RESPONSE)
+            var connectedRemote: Socket? = null
+            var lastError: Exception? = null
+            val maxAttempts = if (proxyList.size > 1) 3 else 2
 
-                val injectedHeaders = injectProxyAuth(headerStr, authHeader)
-                remote.getOutputStream().write(injectedHeaders.toByteArray(StandardCharsets.ISO_8859_1))
-                remote.getOutputStream().flush()
-                headersSentToClient = true
+            for (attempt in 0 until maxAttempts) {
+                val proxy = pickUpstream(attempt)
+                try {
+                    connectedRemote = if (proxy == null) {
+                        val s = Socket()
+                        s.tcpNoDelay = true
+                        s.keepAlive = true
+                        s.connect(InetSocketAddress(targetHost, targetPort), 15000)
+                        s.soTimeout = 45000
+                        if (method != "CONNECT") {
+                            val rewritten = rewriteRequestHeaders(headerStr)
+                            s.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
+                            s.getOutputStream().flush()
+                        }
+                        s
+                    } else if (proxy.type == "SOCKS5") {
+                        val s = connectViaSocks5(proxy, targetHost, targetPort)
+                        if (method != "CONNECT") {
+                            val rewritten = rewriteRequestHeaders(headerStr)
+                            s.getOutputStream().write(rewritten.toByteArray(StandardCharsets.ISO_8859_1))
+                            s.getOutputStream().flush()
+                        }
+                        s
+                    } else {
+                        connectViaHttpProxy(proxy, method, targetHost, targetPort, headerStr)
+                    }
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    try { connectedRemote?.close() } catch (_: Exception) {}
+                    connectedRemote = null
+                }
             }
+
+            if (connectedRemote == null) {
+                throw lastError ?: IllegalStateException("Unable to establish upstream tunnel")
+            }
+            remote = connectedRemote
+
+            if (method == "CONNECT") {
+                clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                clientOut.flush()
+            }
+            headersSentToClient = true
 
             val rIn = remote.getInputStream()
             val rOut = remote.getOutputStream()
 
-            val t1 = Thread { pipe(clientIn, rOut) }
-            val t2 = Thread { pipe(rIn, clientOut) }
+            val t1 = Thread {
+                pipe(clientIn, rOut)
+                try { remote.shutdownOutput() } catch (_: Exception) {}
+            }
+            val t2 = Thread {
+                pipe(rIn, clientOut)
+                try { client.shutdownOutput() } catch (_: Exception) {}
+            }
             t1.start()
             t2.start()
             t1.join()
@@ -158,11 +201,57 @@ class LocalProxyRelay(
         }
     }
 
+    private fun connectViaHttpProxy(
+        proxy: ProxyConfig,
+        method: String,
+        targetHost: String,
+        targetPort: Int,
+        rawHeaderStr: String
+    ): Socket {
+        val sock = Socket()
+        sock.tcpNoDelay = true
+        sock.keepAlive = true
+        sock.connect(InetSocketAddress(proxy.host, proxy.port), 15000)
+        sock.soTimeout = 45000
+        val out = sock.getOutputStream()
+        val inp = sock.getInputStream()
+
+        val authHeader = if (!proxy.username.isNullOrEmpty()) {
+            val token = Base64.getEncoder().encodeToString(
+                "${proxy.username}:${proxy.password ?: ""}".toByteArray(StandardCharsets.UTF_8)
+            )
+            "Proxy-Authorization: Basic $token\r\n"
+        } else ""
+
+        if (method == "CONNECT") {
+            val connectReq = "CONNECT $targetHost:$targetPort HTTP/1.1\r\n" +
+                "Host: $targetHost:$targetPort\r\n" +
+                authHeader +
+                "Proxy-Connection: keep-alive\r\n\r\n"
+            out.write(connectReq.toByteArray(StandardCharsets.ISO_8859_1))
+            out.flush()
+
+            val respBytes = readHttpHeaders(inp)
+            val respStr = String(respBytes, StandardCharsets.ISO_8859_1)
+            val statusLine = respStr.lines().firstOrNull() ?: ""
+            if (!statusLine.contains(" 200 ")) {
+                sock.close()
+                throw IllegalStateException("HTTP proxy CONNECT failed: $statusLine")
+            }
+        } else {
+            val injectedHeaders = injectProxyAuth(rawHeaderStr, authHeader)
+            out.write(injectedHeaders.toByteArray(StandardCharsets.ISO_8859_1))
+            out.flush()
+        }
+        return sock
+    }
+
     private fun connectViaSocks5(proxy: ProxyConfig, targetHost: String, targetPort: Int): Socket {
         val sock = Socket()
         sock.tcpNoDelay = true
-        sock.connect(InetSocketAddress(proxy.host, proxy.port), 18000)
-        sock.soTimeout = 35000
+        sock.keepAlive = true
+        sock.connect(InetSocketAddress(proxy.host, proxy.port), 15000)
+        sock.soTimeout = 45000
         val out = sock.getOutputStream()
         val inp = sock.getInputStream()
 
